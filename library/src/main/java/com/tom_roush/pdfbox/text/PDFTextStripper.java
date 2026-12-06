@@ -49,6 +49,7 @@ import com.tom_roush.pdfbox.pdmodel.common.PDRectangle;
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem;
 import com.tom_roush.pdfbox.pdmodel.interactive.pagenavigation.PDThreadBead;
 import com.tom_roush.pdfbox.util.IterativeMergeSort;
+import com.tom_roush.pdfbox.util.Matrix;
 
 /**
  * This class will take a pdf document and strip out all of the text and ignore the formatting and such. Please note; it
@@ -138,6 +139,29 @@ public class PDFTextStripper extends LegacyPDFStreamEngine
     private boolean sortByPosition = false;
     private boolean addMoreFormatting = false;
 
+    /**
+     * Whether text whose baseline is not horizontal (watermarks, rotated table headers, vertical labels) is kept
+     * together. Line detection in this class only knows horizontal baselines, so by default such text is cut into
+     * arbitrary pieces, at 90 degrees down to one glyph per line. When this option is enabled, glyphs are grouped by
+     * baseline and direction and emitted as whole lines after the regular text of the page.
+     */
+    private boolean handleRotatedText = false;
+
+    // a baseline is considered non-horizontal from ~2 degrees of slope on
+    private static final float ROTATED_SIN = 0.035f;
+    private static final float ROTATED_BASELINE_TOLERANCE = 2f;
+    private static final float ROTATED_WORD_GAP = 0.25f;
+
+    /**
+     * Runs of rotated text collected for the page being processed, in content stream order.
+     */
+    private final List<RotatedTextRun> rotatedTextRuns = new ArrayList<RotatedTextRun>();
+
+    /**
+     * True once text of the current page has been written to the output.
+     */
+    private boolean pageHasOutput;
+
     private float indentThreshold = defaultIndentThreshold;
     private float dropThreshold = defaultDropThreshold;
 
@@ -211,6 +235,7 @@ public class PDFTextStripper extends LegacyPDFStreamEngine
             charactersByArticle.clear();
         }
         characterListMapping.clear();
+        rotatedTextRuns.clear();
     }
 
     /**
@@ -484,6 +509,8 @@ public class PDFTextStripper extends LegacyPDFStreamEngine
         PositionWrapper lastPosition = null;
         PositionWrapper lastLineStartPosition = null;
 
+        pageHasOutput = false;
+
         boolean startOfPage = true; // flag to indicate start of page
         boolean startOfArticle;
         if (charactersByArticle.size() > 0)
@@ -700,6 +727,7 @@ public class PDFTextStripper extends LegacyPDFStreamEngine
             }
             endArticle();
         }
+        writeRotatedText();
         writePageEnd();
     }
 
@@ -707,6 +735,110 @@ public class PDFTextStripper extends LegacyPDFStreamEngine
     {
         return within(y1, y2, .1f) || y2 <= y1 && y2 >= y1 - height1
             || y1 <= y2 && y1 >= y2 - height2;
+    }
+
+    /**
+     * Tells whether the baseline of the given text is not horizontal.
+     */
+    private static boolean isRotated(TextPosition text)
+    {
+        Matrix matrix = text.getTextMatrix();
+        float dx = matrix.getScaleX();
+        float dy = matrix.getShearY();
+        float length = (float) Math.sqrt(dx * dx + dy * dy);
+        return length != 0 && Math.abs(dy) / length >= ROTATED_SIN;
+    }
+
+    /**
+     * Collects a glyph of rotated text for later output, see {@link #setHandleRotatedText(boolean)}. Glyphs end up in
+     * the same run while they follow the same baseline and direction and no unusually large gap separates them.
+     *
+     * @param text the text position, its baseline is known to be non-horizontal
+     */
+    private void addRotatedText(TextPosition text)
+    {
+        Matrix matrix = text.getTextMatrix();
+        float dx = matrix.getScaleX();
+        float dy = matrix.getShearY();
+        float length = (float) Math.sqrt(dx * dx + dy * dy);
+
+        // TextPosition coordinates have the Y axis pointing down, hence the flipped sign
+        float directionX = dx / length;
+        float directionY = -dy / length;
+        // position of the glyph along its baseline and distance of the baseline from the origin
+        float along = text.getX() * directionX + text.getY() * directionY;
+        float baseline = -text.getX() * directionY + text.getY() * directionX;
+        // getWidth() is the projection of the advance on the X axis, the step along the baseline is w / cos
+        float advance = Math.abs(directionX) > 0.08f ? Math.abs(text.getWidth() / directionX)
+            : text.getWidthDirAdj();
+        advance = Math.max(advance, 1f);
+
+        RotatedTextRun run = rotatedTextRuns.isEmpty() ? null
+            : rotatedTextRuns.get(rotatedTextRuns.size() - 1);
+        boolean sameRun = run != null && run.directionX * directionX + run.directionY * directionY >= 0.995f
+            && Math.abs(baseline - run.lastBaseline) <= ROTATED_BASELINE_TOLERANCE;
+        if (sameRun)
+        {
+            // an unusually large gap, or moving backwards, starts a new run even on the same baseline
+            float gap = along - run.lastAlongEnd;
+            sameRun = gap <= run.lastAdvance * 3f && gap >= -run.lastAdvance * 0.5f;
+            if (sameRun && gap > run.lastAdvance * ROTATED_WORD_GAP
+                && run.text.length() > 0 && !run.text.toString().endsWith(" "))
+            {
+                // glyphs of one word are placed tightly, a wider gap between them is a word boundary
+                run.text.append(' ');
+            }
+        }
+        if (!sameRun)
+        {
+            run = new RotatedTextRun(directionX, directionY);
+            rotatedTextRuns.add(run);
+        }
+        run.text.append(text.getUnicode());
+        run.directionX = directionX;
+        run.directionY = directionY;
+        run.lastBaseline = baseline;
+        run.lastAlongEnd = along + advance;
+        run.lastAdvance = advance;
+    }
+
+    /**
+     * Writes the rotated text collected for the page, one run per line. A line separator is written in front of each
+     * run that follows other text, because the lines of regular text are not terminated.
+     *
+     * @throws IOException If there is a problem writing out the text to the document.
+     */
+    private void writeRotatedText() throws IOException
+    {
+        for (RotatedTextRun run : rotatedTextRuns)
+        {
+            if (pageHasOutput)
+            {
+                writeLineSeparator();
+            }
+            output.write(run.text.toString());
+            pageHasOutput = true;
+        }
+        rotatedTextRuns.clear();
+    }
+
+    /**
+     * Glyphs that share a baseline and direction, e.g. the letters of one rotated string.
+     */
+    private static final class RotatedTextRun
+    {
+        final StringBuilder text = new StringBuilder();
+        float directionX;
+        float directionY;
+        float lastBaseline;
+        float lastAlongEnd;
+        float lastAdvance = 1f;
+
+        RotatedTextRun(float newDirectionX, float newDirectionY)
+        {
+            directionX = newDirectionX;
+            directionY = newDirectionY;
+        }
     }
 
     /**
@@ -761,6 +893,7 @@ public class PDFTextStripper extends LegacyPDFStreamEngine
      */
     protected void writeString(String text) throws IOException
     {
+        pageHasOutput = true;
         output.write(text);
     }
 
@@ -785,6 +918,11 @@ public class PDFTextStripper extends LegacyPDFStreamEngine
     @Override
     protected void processTextPosition(TextPosition text)
     {
+        if (handleRotatedText && isRotated(text))
+        {
+            addRotatedText(text);
+            return;
+        }
         boolean showCharacter = true;
         if (suppressDuplicateOverlappingText)
         {
@@ -1184,6 +1322,35 @@ public class PDFTextStripper extends LegacyPDFStreamEngine
     public void setSortByPosition(boolean newSortByPosition)
     {
         sortByPosition = newSortByPosition;
+    }
+
+    /**
+     * Tells whether text with a non-horizontal baseline is kept together, see
+     * {@link #setHandleRotatedText(boolean)}.
+     *
+     * @return true if rotated text is grouped into lines.
+     */
+    public boolean getHandleRotatedText()
+    {
+        return handleRotatedText;
+    }
+
+    /**
+     * Text with a non-horizontal baseline (watermarks, rotated table headers, vertical labels) does not fit the line
+     * detection of this class, which only knows horizontal baselines. By default such text is cut into arbitrary
+     * pieces, at 90 degrees down to one glyph per line, depending on the angle and on the glyph advances.<br>
+     * <br>
+     * When this option is enabled, glyphs are grouped by baseline and direction instead. Each group is written as one
+     * line, with word separators added where the gaps between glyphs are wider than within a word. The lines follow
+     * the regular text of the page, because the reading order of rotated text in relation to the rest of the page is
+     * not known.<br>
+     * The default is <b>false</b>, which keeps the previous behaviour.
+     *
+     * @param newHandleRotatedText true to group rotated text into lines.
+     */
+    public void setHandleRotatedText(boolean newHandleRotatedText)
+    {
+        handleRotatedText = newHandleRotatedText;
     }
 
     /**
